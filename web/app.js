@@ -401,7 +401,7 @@
   function renderApprovals(payload) {
     const items = payload.items || [];
     state.approvals = items;
-    const pending = items.filter((i) => i.status === "pending");
+    const pending = items.filter((i) => i.status === "pending" || i.status === "pending_ticket");
     const countStr = String(pending.length);
     const hasPending = pending.length > 0;
 
@@ -502,7 +502,7 @@
 
     const histBody = $("aprHistoryBody");
     histBody.innerHTML = "";
-    const decided = items.filter((i) => i.status !== "pending").slice(0, 30);
+    const decided = items.filter((i) => i.status !== "pending" && i.status !== "pending_ticket").slice(0, 30);
     if (!decided.length) {
       histBody.innerHTML = `<tr><td colspan="4" class="muted">No approval history yet.</td></tr>`;
     } else {

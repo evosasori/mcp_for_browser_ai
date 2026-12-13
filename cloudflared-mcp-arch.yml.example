@@ -1,0 +1,17 @@
+# Cloudflare Named Tunnel configuration for Gemini PC Agent (Arch Linux)
+# Copy this file to ~/.cloudflared/config.yml (or merge into existing config.yml)
+# after running:
+#   cloudflared tunnel login
+#   cloudflared tunnel create arch-mcp
+#   cloudflared tunnel route dns arch-mcp mcp-arch.tyradi.my.id
+#
+# Replace <TUNNEL_UUID> with your actual tunnel UUID from `cloudflared tunnel list`.
+# IMPORTANT: Only expose port 8767 (MCP server). NEVER expose port 8768 (Admin Dashboard).
+
+tunnel: <TUNNEL_UUID>
+credentials-file: /home/tyr/.cloudflared/<TUNNEL_UUID>.json
+
+ingress:
+  - hostname: mcp-arch.tyradi.my.id
+    service: http://127.0.0.1:8767
+  - service: http_status:404

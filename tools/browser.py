@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import atexit
 import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -38,7 +39,15 @@ RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=Tr
 RW = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="playwright-worker")
-_pw_state: dict[str, Any] = {"pw": None, "browser": None, "page": None, "headless": True}
+_pw_state: dict[str, Any] = {
+    "pw": None,
+    "browser": None,
+    "context": None,
+    "page": None,
+    "headless": True,
+    "cdp": False,
+    "cdp_page_owned": False,
+}
 
 # Phase 1: Local egress proxy (DNS rebinding TOCTOU closure).
 # Single outbound enforcement point for Chromium and the Node HTTP stack.
@@ -913,19 +922,56 @@ def _ensure_page(headless: bool = True):
     from playwright.sync_api import sync_playwright
 
     if _pw_state["page"] is not None:
-        if _pw_state["headless"] == headless and not _pw_state["page"].is_closed():
+        if not _pw_state["page"].is_closed() and (_pw_state.get("cdp") or _pw_state["headless"] == headless):
             return _pw_state["page"]
         _close_sync()
 
+    pw = sync_playwright().start()
+    cdp_url = os.environ.get("BRAVE_CDP_URL", "http://127.0.0.1:9222").strip()
+    if cdp_url:
+        try:
+            browser = pw.chromium.connect_over_cdp(cdp_url, timeout=3000)
+            ctx = (
+                browser.contexts[0]
+                if browser.contexts
+                else browser.new_context(viewport={"width": 1280, "height": 800})
+            )
+            page = ctx.new_page()
+            _pw_state.update({
+                "pw": pw,
+                "browser": browser,
+                "context": ctx,
+                "page": page,
+                "headless": False,
+                "cdp": True,
+                "cdp_page_owned": True,
+                "last_response": None,
+                "navigation_error": None,
+            })
+            return page
+        except Exception:
+            # CDP not active (Brave not launched with --remote-debugging-port=9222);
+            # fall back to isolated Brave/Chromium with egress proxy.
+            pass
+
     proxy_server = _ensure_egress_proxy()
     proxy_cfg = {"server": proxy_server, "bypass": "127.0.0.1,[::1]"}
-    pw = sync_playwright().start()
-    try:
-        browser = pw.chromium.launch(
-            channel="chrome", headless=headless, proxy=proxy_cfg
-        )
-    except Exception:
-        browser = pw.chromium.launch(headless=headless, proxy=proxy_cfg)
+    brave_bin = "/usr/bin/brave"
+    browser = None
+    if Path(brave_bin).exists():
+        try:
+            browser = pw.chromium.launch(
+                executable_path=brave_bin, headless=headless, proxy=proxy_cfg
+            )
+        except Exception:
+            browser = None
+    if browser is None:
+        try:
+            browser = pw.chromium.launch(
+                channel="chrome", headless=headless, proxy=proxy_cfg
+            )
+        except Exception:
+            browser = pw.chromium.launch(headless=headless, proxy=proxy_cfg)
     ctx = browser.new_context(viewport={"width": 1280, "height": 800})
 
     # Install context-level guards BEFORE creating the first page. This is what
@@ -941,6 +987,8 @@ def _ensure_page(headless: bool = True):
         "context": ctx,
         "page": page,
         "headless": headless,
+        "cdp": False,
+        "cdp_page_owned": False,
         "last_response": None,
         "navigation_error": None,
     })
@@ -948,25 +996,37 @@ def _ensure_page(headless: bool = True):
 
 
 def _close_sync() -> str:
-    try:
-        if _pw_state["browser"] is not None:
-            _pw_state["browser"].close()
-    except Exception:
-        pass
+    is_cdp = bool(_pw_state.get("cdp"))
+    if is_cdp:
+        try:
+            page = _pw_state.get("page")
+            if page is not None and _pw_state.get("cdp_page_owned") and not page.is_closed():
+                page.close()
+        except Exception:
+            pass
+    else:
+        try:
+            if _pw_state["browser"] is not None:
+                _pw_state["browser"].close()
+        except Exception:
+            pass
     try:
         if _pw_state["pw"] is not None:
             _pw_state["pw"].stop()
     except Exception:
         pass
-    # Stop the egress proxy only after the browser (its client) has shut down,
-    # so no in-flight proxied connection is torn down prematurely.
-    _stop_egress_proxy()
+    if not is_cdp:
+        # Stop the egress proxy only after the browser (its client) has shut down,
+        # so no in-flight proxied connection is torn down prematurely.
+        _stop_egress_proxy()
     _pw_state.update({
         "pw": None,
         "browser": None,
         "context": None,
         "page": None,
         "headless": True,
+        "cdp": False,
+        "cdp_page_owned": False,
         "last_response": None,
     })
     return "OK: browser closed"

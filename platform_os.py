@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import io
+import json
 import os
 import re
 import shutil
@@ -194,6 +195,14 @@ def gui_env() -> dict[str, str]:
         env["DISPLAY"] = info["display"]
     if info["wayland_display"] and not env.get("WAYLAND_DISPLAY"):
         env["WAYLAND_DISPLAY"] = info["wayland_display"]
+    for key in ("XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS"):
+        val = os.environ.get(key, "").strip()
+        if val and not env.get(key):
+            env[key] = val
+    if not env.get("XDG_RUNTIME_DIR") and hasattr(os, "getuid"):
+        runtime_dir = f"/run/user/{os.getuid()}"
+        if Path(runtime_dir).exists():
+            env["XDG_RUNTIME_DIR"] = runtime_dir
     if not env.get("XAUTHORITY"):
         xauth = Path.home() / ".Xauthority"
         if xauth.exists():
@@ -832,11 +841,51 @@ def list_windows() -> list[dict[str, Any]]:
             )
         return wins
 
-    wmctrl = shutil.which("wmctrl")
-    if not wmctrl:
-        return []
     info = detect_display_env()
     if info["session_type"] == "headless":
+        return []
+
+    hyprctl = shutil.which("hyprctl")
+    if hyprctl and (info["session_type"] == "wayland" or info.get("wayland_display")):
+        try:
+            proc = subprocess.run(
+                [hyprctl, "clients", "-j"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                env=gui_env(),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                clients = json.loads(proc.stdout)
+                if isinstance(clients, list):
+                    for c in clients:
+                        if not isinstance(c, dict):
+                            continue
+                        title = (c.get("title") or c.get("class") or "").strip()
+                        wid = str(c.get("address", "")).strip()
+                        if not title or not wid:
+                            continue
+                        at = c.get("at") or [0, 0]
+                        size = c.get("size") or [0, 0]
+                        wins.append(
+                            {
+                                "id": wid,
+                                "title": title,
+                                "left": int(at[0]) if len(at) >= 1 else 0,
+                                "top": int(at[1]) if len(at) >= 2 else 0,
+                                "width": int(size[0]) if len(size) >= 1 else 0,
+                                "height": int(size[1]) if len(size) >= 2 else 0,
+                                "_backend": "hyprctl",
+                            }
+                        )
+                    return wins
+        except Exception:
+            pass
+
+    wmctrl = shutil.which("wmctrl")
+    if not wmctrl:
         return []
     try:
         proc = subprocess.run(
@@ -914,6 +963,21 @@ def focus_window(title_filter: str) -> tuple[bool, str]:
         except Exception as exc:
             return False, str(exc)
 
+    if w.get("_backend") == "hyprctl":
+        hyprctl = shutil.which("hyprctl")
+        if not hyprctl:
+            return False, "hyprctl is not installed"
+        proc = subprocess.run(
+            [hyprctl, "dispatch", "focuswindow", f"address:{w['id']}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=gui_env(),
+        )
+        if proc.returncode == 0:
+            return True, f"Focused {w['title']!r}"
+        return False, (proc.stderr or proc.stdout or "Failed to focus window").strip()
+
     wmctrl = shutil.which("wmctrl")
     if not wmctrl:
         return False, "wmctrl is not installed on Linux"
@@ -934,6 +998,21 @@ def close_window(title_filter: str) -> tuple[bool, str]:
             return True, f"Closed {w['title']!r}"
         except Exception as exc:
             return False, str(exc)
+
+    if w.get("_backend") == "hyprctl":
+        hyprctl = shutil.which("hyprctl")
+        if not hyprctl:
+            return False, "hyprctl is not installed"
+        proc = subprocess.run(
+            [hyprctl, "dispatch", "closewindow", f"address:{w['id']}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=gui_env(),
+        )
+        if proc.returncode == 0:
+            return True, f"Closed {w['title']!r}"
+        return False, (proc.stderr or proc.stdout or "Failed to close window").strip()
 
     wmctrl = shutil.which("wmctrl")
     if not wmctrl:

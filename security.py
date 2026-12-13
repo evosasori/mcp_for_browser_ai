@@ -1190,7 +1190,7 @@ def decide_approval(approval_id: str, decision: str) -> tuple[bool, dict[str, An
         target = next((i for i in items if i.get("id") == approval_id), None)
         if target is None:
             return False, f"approval '{approval_id}' not found"
-        if target.get("status") != "pending":
+        if target.get("status") not in ("pending", "pending_ticket"):
             return False, f"approval '{approval_id}' is already {target.get('status')}"
         target["status"] = new_status
         target["decided_at"] = datetime.now().isoformat(timespec="seconds")
@@ -1232,13 +1232,37 @@ def request_approval(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, s
     """
     c = cfg.load()
     sec = c.get("security", {})
-    timeout_sec = min(8, max(3, int(sec.get("approval_timeout_seconds", 8))))  # 3-8s, default 8s (hard cap)
+    timeout_sec = min(45, max(3, int(sec.get("approval_timeout_seconds", 8))))
     approval_id = f"apr_{int(time.time())}_{secrets.token_hex(4)}"
     now = time.time()
 
     # Canonical arguments for ticket binding (sorted, JSON-serialized)
     canon_args = _canonicalize_args(arguments)
     args_hash = hashlib.sha256(canon_args.encode("utf-8")).hexdigest()[:16]
+
+    # Reuse a recently approved ticket for the exact same (tool, args_hash)
+    with _file_lock:
+        items = _read_json_retry(APPROVALS_FILE, [])
+        if not isinstance(items, list):
+            items = []
+        items = _prune_and_expire_approvals(items)
+        matched_idx = None
+        for idx, it in enumerate(items):
+            if (
+                it.get("status") == "approved"
+                and it.get("tool") == tool_name
+                and it.get("args_hash") == args_hash
+                and (now - float(it.get("expires_ts") or now)) <= 600
+            ):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            matched = items[matched_idx]
+            matched["status"] = "used"
+            matched["decided_at"] = datetime.now().isoformat(timespec="seconds")
+            _write_json_atomic(APPROVALS_FILE, items)
+            audit_log("approval_ticket_consumed", f"id={matched.get('id')} tool={tool_name}")
+            return True, ""
 
     impact = build_impact_preview(tool_name, arguments)
     safe_impact = sanitize_output(impact)
